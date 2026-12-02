@@ -1,6 +1,6 @@
 from netbox.plugins import PluginConfig, get_plugin_config
 
-__version__ = "0.33.0"
+__version__ = "0.33.1"
 
 
 class NetBoxUtilitiesConfig(PluginConfig):

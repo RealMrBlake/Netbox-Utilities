@@ -27,8 +27,13 @@
       }
       const outdatedCell = cell.parentElement.querySelector("[data-nbu-sw-outdated]");
       if (!data.latest) {
-        const reason = data.disabled ? "Abfrage abgeschaltet" : data.errors?.length ? `Fehler: ${data.errors.join("; ")}` : "Keine Quelle kennt dieses Produkt";
-        cell.innerHTML = `<span class="text-muted small" title="${escape(reason)}">${data.errors?.length && !data.found?.length ? '<i class="mdi mdi-alert-outline text-warning"></i> nicht erreichbar' : "nicht gefunden"}</span>`;
+        const reason = data.disabled
+          ? "Abfrage abgeschaltet"
+          : "Keine Quelle kennt dieses Produkt" + (data.errors?.length ? `. Nicht erreichbar: ${data.errors.join("; ")}` : "");
+        const label = data.unreachable
+          ? '<i class="mdi mdi-alert-outline text-warning" aria-hidden="true"></i> nicht erreichbar'
+          : data.disabled ? "nicht geprüft" : "nicht gefunden";
+        cell.innerHTML = `<span class="text-muted small" title="${escape(reason)}">${label}</span>`;
         if (outdatedCell) { outdatedCell.dataset.value = "-1"; outdatedCell.innerHTML = '<span class="text-muted">—</span>'; }
         return;
       }

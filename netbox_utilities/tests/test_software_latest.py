@@ -188,3 +188,47 @@ class PackageSourcesTest(SimpleTestCase):
             "VLC media player", sources=["scoop"], mapping={"VLC media player": {"scoop": "vlc"}}, fetch=fetch
         )
         self.assertEqual(result["latest"], "3.0.24")
+
+
+class ReachabilityTest(SimpleTestCase):
+    def setUp(self):
+        latest.REPOLOGY_INTERVAL = 0
+        latest._repology_paused_until = 0.0
+
+    def tearDown(self):
+        latest._repology_paused_until = 0.0
+
+    def test_unknown_product_with_one_failing_source_is_not_unreachable(self):
+        def fetch(url, **kwargs):
+            if "repology" in url:
+                raise OSError("Network is unreachable")
+
+        result = latest.find_latest("Sophos Endpoint Agent", sources=["endoflife", "repology"], mapping={}, fetch=fetch)
+
+        self.assertIsNone(result["latest"])
+        self.assertFalse(result["unreachable"])
+        self.assertEqual(len(result["errors"]), 1)
+
+    def test_all_sources_failing_is_unreachable(self):
+        def fetch(url, **kwargs):
+            raise OSError("down")
+
+        result = latest.find_latest("Firefox", sources=["endoflife", "scoop"], mapping={}, fetch=fetch)
+        self.assertTrue(result["unreachable"])
+
+    def test_repology_pauses_after_a_network_error(self):
+        calls = []
+
+        def fetch(url, **kwargs):
+            calls.append(url)
+            raise OSError("Network is unreachable")
+
+        latest.find_latest("Firefox", sources=["repology"], mapping={}, fetch=fetch)
+        result = latest.find_latest("Thunderbird", sources=["repology"], mapping={}, fetch=fetch)
+
+        self.assertEqual(len(calls), 1)
+        self.assertIn("pausiert", result["errors"][0])
+
+    def test_winget_without_token_is_not_asked(self):
+        result = latest.find_latest("Firefox", sources=["winget"], mapping={}, fetch=lambda url, **kwargs: 1 / 0)
+        self.assertEqual(result["errors"], [])

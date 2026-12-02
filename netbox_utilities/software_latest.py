@@ -51,8 +51,12 @@ NOISE = re.compile(
 VERSION_TOKEN = re.compile(r"\bv?\d+(?:\.\d+)+\w*\b")
 VENDORS = {"microsoft", "mozilla", "google", "adobe", "oracle", "videolan", "the", "apache", "igor"}
 
+# After a network error Repology is left alone for a while instead of timing out on every product.
+REPOLOGY_PAUSE = 600
+
 _repology_lock = threading.Lock()
 _repology_last = 0.0
+_repology_paused_until = 0.0
 
 
 def clean_name(name):
@@ -289,13 +293,18 @@ def query_endoflife(project, fetch=fetch_json):
 
 
 def query_repology(project, fetch=fetch_json):
-    global _repology_last
+    global _repology_last, _repology_paused_until
     with _repology_lock:
+        if time.monotonic() < _repology_paused_until:
+            raise RuntimeError("pausiert nach einem Netzwerkfehler, nächster Versuch in einigen Minuten")
         wait = _repology_last + REPOLOGY_INTERVAL - time.monotonic()
         if wait > 0:
             time.sleep(wait)
         try:
             packages = fetch(f"https://repology.org/api/v1/project/{urllib.parse.quote(project, safe='+')}")
+        except Exception:
+            _repology_paused_until = time.monotonic() + REPOLOGY_PAUSE
+            raise
         finally:
             _repology_last = time.monotonic()
     version = parse_repology(packages) if packages else None
@@ -371,25 +380,29 @@ PRODUCT_QUERIES = {"chocolatey": query_chocolatey, "scoop": query_scoop, "winget
 
 def find_latest(name, manufacturer="", sources=None, mapping=None, fetch=fetch_json):
     """
-    Ask every source for the product; returns {"latest", "found": [...], "errors": [...]}.
+    Ask every source for the product; returns {"latest", "found": [...], "errors": [...], "unreachable"}.
 
+    "unreachable" means no source answered at all; a source that answered "unknown" counts as answered.
     Without a manual mapping the guessed names are tried one after another until a source knows one.
     """
     sources = configured_sources() if sources is None else sources
     manual = mapping_for(name, mapping)
-    found, errors = [], []
+    found, errors, answered = [], [], 0
     if manual is False:
         return {"latest": None, "found": [], "errors": [], "disabled": True}
     for source in sources:
         if isinstance(manual, dict) and not manual.get(source):
             continue
         mapped = manual[source] if isinstance(manual, dict) else None
+        if source == "winget" and not github_token():
+            continue
         if source in PRODUCT_QUERIES:
             try:
                 hit = PRODUCT_QUERIES[source](name, manufacturer, project=mapped, fetch=fetch)
             except Exception as error:  # noqa: BLE001 - network problems must not break the page
                 errors.append(f"{SOURCE_LABELS[source]}: {error}")
                 continue
+            answered += 1
             if hit:
                 found.append({"source": source, "label": SOURCE_LABELS[source], **hit})
             continue
@@ -401,8 +414,16 @@ def find_latest(name, manufacturer="", sources=None, mapping=None, fetch=fetch_j
                 break
             if hit:
                 found.append({"source": source, "label": SOURCE_LABELS[source], "project": project, **hit})
+                answered += 1
                 break
-    return {"latest": combine(found), "found": found, "errors": errors}
+        else:
+            answered += 1
+    return {
+        "latest": combine(found),
+        "found": found,
+        "errors": errors,
+        "unreachable": bool(errors) and not answered,
+    }
 
 
 def cache_key(name, manufacturer):
@@ -411,7 +432,7 @@ def cache_key(name, manufacturer):
 
 
 def lookup(name, manufacturer="", refresh=False):
-    """find_latest() with the Django cache; failed lookups are cached for one hour only."""
+    """find_latest() with the Django cache; lookups with errors are cached for one hour only."""
     from django.core.cache import cache
     from django.utils import timezone
 
@@ -421,5 +442,5 @@ def lookup(name, manufacturer="", refresh=False):
     result = find_latest(name, manufacturer)
     result["checked"] = timezone.now().isoformat(timespec="minutes")
     hours = float(plugin_setting("software_latest_cache_hours", DEFAULT_CACHE_HOURS))
-    cache.set(key, result, int(3600 if result["errors"] and not result["found"] else hours * 3600))
+    cache.set(key, result, int(3600 if result["errors"] else hours * 3600))
     return {**result, "cached": False}

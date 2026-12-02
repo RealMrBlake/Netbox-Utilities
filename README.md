@@ -573,7 +573,11 @@ loaded in the background after the page and cached (`software_latest_cache_hours
 failed lookups one hour); *Online neu prüfen* asks again. NetBox needs outbound
 HTTPS to `endoflife.date`, `repology.org`, `community.chocolatey.org`,
 `raw.githubusercontent.com` and (for winget) `api.github.com`; `HTTP_PROXIES` from the NetBox
-configuration is used. Repology is queried at most once per second.
+configuration is used. Repology is queried at most once per second and, after
+a network error, left alone for ten minutes. *nicht gefunden* means no source
+knows the product; *nicht erreichbar* only appears when no source answered at
+all. Results with errors are cached for one hour only, so missing sources are
+asked again.
 
 Devices that already have a report are transferred once with:
 
