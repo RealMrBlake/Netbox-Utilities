@@ -229,9 +229,10 @@ sudo systemctl restart netbox netbox-rq
 | `switch_device_roles` | `["Switch"]` | Device roles (case-insensitive) that get the front panel and export button |
 | `software_enabled` | `True` | Client software overview and **Software** device tab (requires netbox-slm) |
 | `software_device_roles` | `["Client", "Windows Client"]` | Device roles (name or slug, case-insensitive) shown in the client software overview and given the **Software** tab |
-| `software_latest_enabled` | `True` | Look up the newest version of each product online (endoflife.date, Repology) |
-| `software_latest_sources` | `["endoflife", "repology"]` | Online sources to ask |
-| `software_latest_mapping` | `{}` | Project names per product name, e.g. `{"Google Chrome": {"endoflife": "chrome", "repology": "chromium"}}`; `False` skips a product |
+| `software_latest_enabled` | `True` | Look up the newest version of each product online |
+| `software_latest_sources` | `["endoflife", "repology", "chocolatey", "scoop", "winget"]` | Online sources to ask |
+| `software_latest_mapping` | `{}` | Project names / package ids per product name, e.g. `{"VLC media player": {"winget": "VideoLAN.VLC"}, "Google Chrome": {"endoflife": "chrome"}}`; `False` skips a product |
+| `software_latest_github_token` | `""` | GitHub token for the winget source (no scopes needed); without one winget is skipped |
 | `software_latest_cache_hours` | `24` | How long online results are cached |
 | `wireless_trace_enabled` | `True` | Cable trace continues across wireless links (radio bridges) to the cabled port of the peer radio |
 
@@ -551,15 +552,27 @@ the deletion.
 **Newest version according to the internet.** The product list gets the columns
 *Laut Internet* and *Veraltet*, and a product's page shows the newest version
 next to its own versions, each marked *aktuell* or *veraltet*. The versions come
-from [endoflife.date](https://endoflife.date) (latest patch of the supported
-release cycles) and [Repology](https://repology.org) (newest upstream version,
-preferring winget, Chocolatey and Scoop); the newer of both wins. Product names
-are guessed (`Mozilla Firefox (x64 de)` → `firefox`, then `mozilla-firefox`);
-where the guess fails, set `software_latest_mapping`. Only the precision of the
+from free, open sources; the newest version any of them knows wins:
+
+| Source | What it delivers | Names |
+|---|---|---|
+| [endoflife.date](https://endoflife.date) | latest patch of the supported release cycles | guessed slug (`firefox`) |
+| [Repology](https://repology.org) | newest upstream version, preferring winget, Chocolatey and Scoop | guessed project (`firefox`, `vlc`) |
+| [Chocolatey](https://community.chocolatey.org) | newest package of the community repository; exact id or title matches only | search by name |
+| [Scoop](https://scoop.sh) | version of the manifest in the buckets *Main* and *Extras* | guessed id (`notepadplusplus`) |
+| [winget](https://github.com/microsoft/winget-pkgs) | highest version of the package in winget-pkgs | `Manufacturer.Product` (`Mozilla.Firefox`) |
+
+winget is read through the GitHub API, which allows only 60 requests per hour
+without a token, so it is used only with `software_latest_github_token` (a
+fine-grained token without any permissions is enough). Product names are
+guessed (`Mozilla Firefox (x64 de)` → `firefox`, then `mozilla-firefox`); the
+tooltip at each source shows the matched project. Where a guess fails or hits
+the wrong project, set `software_latest_mapping`. Only the precision of the
 online version counts: `128.0.3.8945` is current against `128.0.3`. Results are
 loaded in the background after the page and cached (`software_latest_cache_hours`,
 failed lookups one hour); *Online neu prüfen* asks again. NetBox needs outbound
-HTTPS to `endoflife.date` and `repology.org`; `HTTP_PROXIES` from the NetBox
+HTTPS to `endoflife.date`, `repology.org`, `community.chocolatey.org`,
+`raw.githubusercontent.com` and (for winget) `api.github.com`; `HTTP_PROXIES` from the NetBox
 configuration is used. Repology is queried at most once per second.
 
 Devices that already have a report are transferred once with:

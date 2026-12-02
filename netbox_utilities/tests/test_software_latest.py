@@ -28,6 +28,7 @@ class CompareTest(SimpleTestCase):
 
     def test_newest_is_numeric(self):
         self.assertEqual(latest.newest(["9.11", "10.2", "10.10", None]), "10.10")
+        self.assertEqual(latest.newest(["161.0.0", "161.0", "160.0.1"]), "161.0")
 
 
 class ParseTest(SimpleTestCase):
@@ -119,3 +120,71 @@ class SslContextTest(SimpleTestCase):
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(context.check_hostname)
         self.assertFalse(context.verify_flags & getattr(ssl, "VERIFY_X509_STRICT", 0))
+
+
+CHOCOLATEY_XML = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns:d="http://schemas.microsoft.com/ado/2007/08/dataservices"
+      xmlns:m="http://schemas.microsoft.com/ado/2007/08/dataservices/metadata" xmlns="http://www.w3.org/2005/Atom">
+  <entry><title type="text">vlc</title>
+    <m:properties><d:Title>VLC media player</d:Title><d:Version>3.0.24</d:Version></m:properties></entry>
+  <entry><title type="text">vlc.portable</title>
+    <m:properties><d:Title>VLC media player (Portable)</d:Title><d:Version>3.0.21</d:Version></m:properties></entry>
+  <entry><title type="text">vlc-nightly</title>
+    <m:properties><d:Title>VLC nightly</d:Title><d:Version>4.0.0</d:Version></m:properties></entry>
+</feed>"""
+
+
+class PackageSourcesTest(SimpleTestCase):
+    def test_package_ids_follow_chocolatey_and_scoop_spelling(self):
+        self.assertIn("notepadplusplus", latest.package_ids("Notepad++ (64-bit x64)"))
+        self.assertEqual(latest.package_ids("Google Chrome", "Google LLC")[:2], ["chrome", "googlechrome"])
+
+    def test_winget_identifier_from_manufacturer_and_name(self):
+        self.assertEqual(latest.winget_ids("Mozilla Firefox (x64 de)", "Mozilla"), ["Mozilla.Firefox"])
+        self.assertEqual(latest.winget_ids("Firefox", "Mozilla"), ["Mozilla.Firefox"])
+
+    def test_chocolatey_accepts_exact_id_or_title_only(self):
+        version, package_id = latest.parse_chocolatey(CHOCOLATEY_XML, ["vlc"], set())
+        self.assertEqual((version, package_id), ("3.0.24", "vlc"))
+        self.assertEqual(latest.parse_chocolatey(CHOCOLATEY_XML, [], {"vlc media player"})[0], "3.0.24")
+        self.assertEqual(latest.parse_chocolatey(CHOCOLATEY_XML, ["vlcplayer"], {"other"}), (None, None))
+        self.assertEqual(latest.parse_chocolatey("<broken", ["vlc"], set()), (None, None))
+
+    def test_scoop_tries_buckets_until_a_manifest_exists(self):
+        calls = []
+
+        def fetch(url, **kwargs):
+            calls.append(url)
+            return {"version": "161.0"} if "/Extras/" in url and url.endswith("/firefox.json") else None
+
+        hit = latest.query_scoop("Mozilla Firefox", "Mozilla", fetch=fetch)
+        self.assertEqual((hit["version"], hit["project"]), ("161.0", "extras/firefox"))
+        self.assertEqual(len(calls), 2)
+
+    def test_winget_needs_token_and_skips_sub_packages(self):
+        listing = [
+            {"name": "160.0.1", "type": "dir"},
+            {"name": "99.0", "type": "dir"},
+            {"name": "ESR", "type": "dir"},
+            {"name": "README.md", "type": "file"},
+        ]
+        seen = {}
+
+        def fetch(url, headers=None, **kwargs):
+            seen.update(url=url, headers=headers)
+            return listing
+
+        self.assertIsNone(latest.query_winget("Firefox", "Mozilla", fetch=fetch, token=""))
+        hit = latest.query_winget("Firefox", "Mozilla", fetch=fetch, token="secret")
+        self.assertEqual(hit["version"], "160.0.1")
+        self.assertTrue(seen["url"].endswith("/contents/manifests/m/Mozilla/Firefox"))
+        self.assertEqual(seen["headers"]["Authorization"], "Bearer secret")
+
+    def test_mapping_passes_ids_to_package_sources(self):
+        def fetch(url, **kwargs):
+            return {"version": "3.0.24"} if url.endswith("/bucket/vlc.json") else None
+
+        result = latest.find_latest(
+            "VLC media player", sources=["scoop"], mapping={"VLC media player": {"scoop": "vlc"}}, fetch=fetch
+        )
+        self.assertEqual(result["latest"], "3.0.24")

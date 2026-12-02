@@ -5,6 +5,9 @@ Sources:
 - endoflife.date (https://endoflife.date/docs/api/v1/): release cycles with their latest patch version.
 - Repology (https://repology.org/api): aggregates 300+ package repositories, among them winget,
   Chocolatey and Scoop, and marks the newest known upstream version.
+- Chocolatey community repository (OData search): newest package version, exact id or title only.
+- Scoop buckets Main and Extras (raw manifests on GitHub): the "version" of the manifest.
+- winget-pkgs (GitHub API, only with a GitHub token): highest version folder of a package identifier.
 
 The pure helpers (name candidates, response parsing, version comparison) carry no NetBox
 dependency; lookup() adds HTTP, NetBox's HTTP_PROXIES and the Django cache.
@@ -19,12 +22,21 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from collections import Counter
 
-from .software import version_key
-
-SOURCES = ("endoflife", "repology")
-SOURCE_LABELS = {"endoflife": "endoflife.date", "repology": "Repology"}
+SOURCES = ("endoflife", "repology", "chocolatey", "scoop", "winget")
+SOURCE_LABELS = {
+    "endoflife": "endoflife.date",
+    "repology": "Repology",
+    "chocolatey": "Chocolatey",
+    "scoop": "Scoop",
+    "winget": "winget",
+}
+SCOOP_BUCKETS = ("Main", "Extras")
+ODATA = "{http://schemas.microsoft.com/ado/2007/08/dataservices}"
+ODATA_META = "{http://schemas.microsoft.com/ado/2007/08/dataservices/metadata}"
+ATOM = "{http://www.w3.org/2005/Atom}"
 DEFAULT_CACHE_HOURS = 24
 TIMEOUT = 10
 # Repositories whose packages are what Windows clients actually install.
@@ -74,6 +86,25 @@ def name_candidates(name, manufacturer=""):
     return candidates[:5]
 
 
+def package_ids(name, manufacturer=""):
+    """Package ids as Chocolatey and Scoop spell them: no separators, "+" as "plus" (notepadplusplus)."""
+    ids = []
+    for candidate in name_candidates(name, manufacturer):
+        for variant in (candidate.replace("-", ""), candidate.replace("+", "plus").replace("-", "")):
+            if variant and variant not in ids:
+                ids.append(variant)
+    return ids[:5]
+
+
+def winget_ids(name, manufacturer=""):
+    """Guessed winget identifiers ("Mozilla Firefox", "Mozilla" -> Mozilla.Firefox); case matters on GitHub."""
+    words = clean_name(name).split()
+    vendor = (str(manufacturer or "").split() or words[:1] or [""])[0]
+    rest = words[1:] if words and words[0].casefold() == vendor.casefold() else words
+    product = "".join(re.sub(r"[^\w+]", "", word) for word in rest)
+    return [f"{vendor}.{product}"] if vendor and product else []
+
+
 def numbers(version):
     return tuple(int(part) for part in re.findall(r"\d+", str(version or "")))
 
@@ -92,9 +123,18 @@ def compare(installed, latest):
     return "current" if have >= want else "outdated"
 
 
+def significant(version):
+    """Numbers without trailing zeros: 161.0.0 and 161.0 are the same version."""
+    parts = numbers(version)
+    while parts and parts[-1] == 0:
+        parts = parts[:-1]
+    return parts
+
+
 def newest(versions):
+    """Highest version; of equal ones the shortest spelling (161.0 rather than 161.0.0)."""
     versions = [version for version in versions if version]
-    return max(versions, key=lambda version: (numbers(version), version_key(version))) if versions else None
+    return max(versions, key=lambda version: (significant(version), -len(version))) if versions else None
 
 
 def parse_endoflife(payload):
@@ -116,6 +156,38 @@ def parse_repology(packages):
         return None
     top = max(counts.values())
     return newest(version for version, count in counts.items() if count == top)
+
+
+def parse_chocolatey(xml_text, ids, titles):
+    """Newest version of a search hit whose id is one of ids or whose title (without "(Install)") is in titles."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None, None
+    ids = {value.casefold() for value in ids}
+    titles = {value.casefold() for value in titles}
+    hits = []
+    for entry in root.iter(f"{ATOM}entry"):
+        package_id = (entry.findtext(f"{ATOM}title") or "").casefold()
+        properties = entry.find(f"{ODATA_META}properties")
+        if properties is None:
+            continue
+        title = re.sub(
+            r"\s*\((?:install|portable)\)$", "", properties.findtext(f"{ODATA}Title") or "", flags=re.IGNORECASE
+        )
+        base_id = re.sub(r"\.(install|portable)$", "", package_id)
+        if base_id in ids or title.casefold() in titles:
+            hits.append((package_id, properties.findtext(f"{ODATA}Version")))
+    return newest(version for _, version in hits), (hits[0][0] if hits else None)
+
+
+def parse_winget(listing):
+    """Highest version folder of a winget-pkgs package directory (sub-packages like "ESR" are skipped)."""
+    return newest(
+        item.get("name")
+        for item in listing or ()
+        if item.get("type") == "dir" and re.match(r"^\d+(\.\d+)*", item.get("name") or "")
+    )
 
 
 def combine(found):
@@ -195,12 +267,15 @@ def opener():
     return urllib.request.build_opener(*handlers)
 
 
-def fetch_json(url):
-    """Parsed JSON, or None for 404. Other failures raise."""
-    request = urllib.request.Request(url, headers={"User-Agent": user_agent(), "Accept": "application/json"})
+def fetch_json(url, text=False, headers=None):
+    """Parsed JSON (or the text with text=True), None for 404. Other failures raise."""
+    request = urllib.request.Request(
+        url, headers={"User-Agent": user_agent(), "Accept": "*/*" if text else "application/json", **(headers or {})}
+    )
     try:
         with opener().open(request, timeout=TIMEOUT) as response:
-            return json.loads(response.read().decode("utf-8"))
+            body = response.read().decode("utf-8")
+            return body if text else json.loads(body)
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return None
@@ -227,7 +302,71 @@ def query_repology(project, fetch=fetch_json):
     return {"version": version, "url": f"https://repology.org/project/{project}/versions"} if version else None
 
 
+def query_chocolatey(name, manufacturer, project=None, fetch=fetch_json):
+    """Search by the cleaned name (or the mapped id) and accept exact id or title matches only."""
+    ids = [project] if project else package_ids(name, manufacturer)
+    cleaned = clean_name(name)
+    titles = set() if project else {cleaned, " ".join(cleaned.split()[1:])} - {""}
+    term = project or cleaned
+    url = (
+        "https://community.chocolatey.org/api/v2/Search()?searchTerm="
+        + urllib.parse.quote(f"'{term}'")
+        + "&targetFramework=''&includePrerelease=false&$filter=IsLatestVersion&$top=20"
+    )
+    xml_text = fetch(url, text=True)
+    version, package_id = parse_chocolatey(xml_text, ids, titles) if xml_text else (None, None)
+    if not version:
+        return None
+    return {"version": version, "project": package_id, "url": f"https://community.chocolatey.org/packages/{package_id}"}
+
+
+def query_scoop(name, manufacturer, project=None, fetch=fetch_json):
+    for package in [project] if project else package_ids(name, manufacturer):
+        for bucket in SCOOP_BUCKETS:
+            manifest = fetch(
+                f"https://raw.githubusercontent.com/ScoopInstaller/{bucket}/master/bucket/{urllib.parse.quote(package)}.json"
+            )
+            if manifest and manifest.get("version"):
+                return {
+                    "version": str(manifest["version"]),
+                    "project": f"{bucket.lower()}/{package}",
+                    "url": f"https://github.com/ScoopInstaller/{bucket}/blob/master/bucket/{package}.json",
+                }
+    return None
+
+
+def github_token():
+    return plugin_setting("software_latest_github_token", "") or ""
+
+
+def query_winget(name, manufacturer, project=None, fetch=fetch_json, token=None):
+    """Needs a GitHub token: without one GitHub allows only 60 API requests per hour."""
+    token = github_token() if token is None else token
+    if not token:
+        return None
+    for identifier in [project] if project else winget_ids(name, manufacturer):
+        publisher, _, package = identifier.partition(".")
+        if not package:
+            continue
+        path = f"manifests/{publisher[0].lower()}/{publisher}/{package.replace('.', '/')}"
+        listing = fetch(
+            f"https://api.github.com/repos/microsoft/winget-pkgs/contents/{urllib.parse.quote(path)}",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+        )
+        version = parse_winget(listing) if isinstance(listing, list) else None
+        if version:
+            return {
+                "version": version,
+                "project": identifier,
+                "url": f"https://github.com/microsoft/winget-pkgs/tree/master/{path}",
+            }
+    return None
+
+
+# Sources asked once per guessed project name ...
 QUERIES = {"endoflife": query_endoflife, "repology": query_repology}
+# ... and sources that derive their own ids from product name and manufacturer.
+PRODUCT_QUERIES = {"chocolatey": query_chocolatey, "scoop": query_scoop, "winget": query_winget}
 
 
 def find_latest(name, manufacturer="", sources=None, mapping=None, fetch=fetch_json):
@@ -242,13 +381,19 @@ def find_latest(name, manufacturer="", sources=None, mapping=None, fetch=fetch_j
     if manual is False:
         return {"latest": None, "found": [], "errors": [], "disabled": True}
     for source in sources:
-        if isinstance(manual, dict):
-            if not manual.get(source):
+        if isinstance(manual, dict) and not manual.get(source):
+            continue
+        mapped = manual[source] if isinstance(manual, dict) else None
+        if source in PRODUCT_QUERIES:
+            try:
+                hit = PRODUCT_QUERIES[source](name, manufacturer, project=mapped, fetch=fetch)
+            except Exception as error:  # noqa: BLE001 - network problems must not break the page
+                errors.append(f"{SOURCE_LABELS[source]}: {error}")
                 continue
-            projects = [manual[source]]
-        else:
-            projects = name_candidates(name, manufacturer)
-        for project in projects:
+            if hit:
+                found.append({"source": source, "label": SOURCE_LABELS[source], **hit})
+            continue
+        for project in [mapped] if mapped else name_candidates(name, manufacturer):
             try:
                 hit = QUERIES[source](project, fetch=fetch)
             except Exception as error:  # noqa: BLE001 - network problems must not break the page

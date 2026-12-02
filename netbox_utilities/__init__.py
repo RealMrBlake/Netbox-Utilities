@@ -1,6 +1,6 @@
 from netbox.plugins import PluginConfig, get_plugin_config
 
-__version__ = "0.32.1"
+__version__ = "0.33.0"
 
 
 class NetBoxUtilitiesConfig(PluginConfig):
@@ -35,8 +35,9 @@ class NetBoxUtilitiesConfig(PluginConfig):
         "software_enabled": True,
         "software_device_roles": ["Client", "Windows Client"],
         "software_latest_enabled": True,
-        "software_latest_sources": ["endoflife", "repology"],
+        "software_latest_sources": ["endoflife", "repology", "chocolatey", "scoop", "winget"],
         "software_latest_mapping": {},
+        "software_latest_github_token": "",
         "software_latest_cache_hours": 24,
     }
     middleware = [
